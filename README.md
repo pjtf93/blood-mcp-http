@@ -14,7 +14,9 @@ It speaks 2026-07-28, 2025-11-25 and 2025-06-18 on one endpoint and keeps no sta
 blood pkg add github:pjtf93/blood-mcp-http@v0.1.0 --name mcp_http --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
-If it asks for more access, add the `grants` of `workspace.blood` to your `package.blood`.
+It stops and prints the access that `http` and its dependencies need. Add those lines to the `grants`
+of your `package.blood` and run it again. If your project already depends on `http`, with its own
+grants, nothing else is needed.
 
 ## Use
 
