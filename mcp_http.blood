@@ -1,0 +1,194 @@
+/// MCP over HTTP: checks each POST, runs it on its own `mcp.Session` and builds the response.
+///
+/// No state is kept between requests, for old and new protocol versions alike. Tools must not use
+/// `x-mcp-header` in their schemas: the headers it asks for are not checked.
+namespace mcp_http
+
+/// Error code MCP 2026-07-28 gives to headers that are missing or differ from the body.
+pub const ERROR_HEADER_MISMATCH: i32 = -32020
+
+priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+
+pub struct Config {
+    /// Values of `Origin` to accept, such as `https://example.com`. Requests from any other web page
+    /// are refused. Requests without `Origin`, as programs send them, are always accepted.
+    pub origins: Vec<str> = []
+}
+
+/// A request the application has to answer, with `mcp.Session.reply_*` on `session`.
+pub struct Exchange {
+    pub session: mcp.Session
+    priv is_modern: bool
+}
+
+pub enum Step {
+    /// Nothing left to do but send this.
+    Done { response: http.Response }
+    /// Answer `event` on the exchange's session, then call `finish`.
+    Ask { exchange: Exchange, event: mcp.Event }
+}
+
+/// Takes a request to the MCP endpoint, of any method. `session` must be new.
+pub fn accept(req: http.Request, config: Config, move session: mcp.Session) -> Step {
+    if req.header("origin") is .Some(origin) && !config.origins.contains(origin) {
+        return refuse(403, .None, jsonrpc.RpcError.invalid_request_msg("origin not allowed"))
+    }
+    if !(req.method() is .Post) { return .Done(http.Response.empty(405).with_header("allow", "POST")) }
+    if !is_json(req.header("content-type") ?? "") {
+        return refuse(415, .None, jsonrpc.RpcError.invalid_request_msg("Content-Type must be application/json"))
+    }
+    let body = req.body_bytes()
+    if body.len() > session.max_message_bytes() {
+        return refuse(413, .None, jsonrpc.RpcError.invalid_request_msg("message too large"))
+    }
+    let options = jsonrpc.Options { max_payload_bytes: session.max_message_bytes(), max_batch_len: 0 }
+    let .Ok(incoming) = try jsonrpc.parse_incoming_bytes_with(body, options) else {
+        // The session tells malformed JSON from a batch.
+        return run(move session, body, true)
+    }
+    match incoming {
+        .Single(.Notification(_)) => .Done(http.Response.empty(202)),
+        .Single(.Request(call)) => {
+            if call.id.is_null() { return run(move session, body, true) }
+            let doc = std.json.Doc.parse(call.params ?? "{}") catch { std.json.Bad { .. } => std.json.Doc.new() }
+            route(req, move session, call.id, call.method, doc.root(), body)
+        },
+        _ => run(move session, body, true),
+    }
+}
+
+/// Builds the response once the event has been answered.
+///
+/// Only the answer is sent: progress and log messages would need an event stream.
+pub fn finish(move exchange: Exchange) -> http.Response {
+    let Exchange { session, is_modern } = move exchange
+    for out in session.take_outbound() {
+        if out.kind is .CallNotification(_) || out.kind is .Notification { continue }
+        return http.Response.bytes(status_of(out.bytes.view_of(), is_modern), std.bytes.Bytes.into_vec(out.bytes.clone()))
+            .with_content_type("application/json")
+            .with_header("cache-control", "no-store")
+    }
+    error_response(500, .None, jsonrpc.RpcError.internal_error("the request was not answered"))
+}
+
+priv fn route(req: http.Request, move session: mcp.Session, id: jsonrpc.Id, method: str, params: std.json.DocNode, body: [u8]) -> Step {
+    let named = req.header("mcp-protocol-version")
+    let meta = params.get("_meta")
+    let declared: Option<str> = match meta {
+        .Some(m) => match m.get(META_VERSION) { .Some(v) => v.as_str(), .None => .None },
+        .None => .None,
+    }
+    if declared is .None {
+        // The handshake comes before any version is agreed.
+        if method == "initialize" { return run(move session, body, false) }
+        let .Some(version) = named else { return mismatch(id, "MCP-Protocol-Version header is missing") }
+        let known = mcp.Version.parse(version)
+        if known is .None { return refuse(400, .Some(id.clone()), mcp.unsupported_protocol_version(version)) }
+        if known is .Some(v) && v.era() is .Handshake {
+            prime(mut session, version)
+            return run(move session, body, false)
+        }
+        return refuse(400, .Some(id.clone()), jsonrpc.RpcError.invalid_params("missing _meta.$META_VERSION"))
+    }
+    if mismatch_in(req, named, declared ?? "", method, params) is .Some(problem) { return mismatch(id, problem) }
+    let has_capabilities = match meta {
+        .Some(m) => match m.get(META_CAPABILITIES) { .Some(c) => c.is_object(), .None => false },
+        .None => false,
+    }
+    let is_supported = match mcp.Version.parse(declared ?? "") { .Some(v) => v.era() is .Modern, .None => false }
+    if is_supported && !has_capabilities {
+        return refuse(400, .Some(id.clone()), jsonrpc.RpcError.invalid_params("missing _meta.$META_CAPABILITIES"))
+    }
+    run(move session, body, true)
+}
+
+/// What is wrong with the headers that repeat parts of the body, if anything.
+priv fn mismatch_in(req: http.Request, named: Option<str>, declared: str, method: str, params: std.json.DocNode) -> Option<str> {
+    if named is .None { return .Some("MCP-Protocol-Version header is missing") }
+    if named != .Some(declared.clone()) { return .Some("MCP-Protocol-Version header does not match the body") }
+    let .Some(sent) = req.header("mcp-method") else { return .Some("Mcp-Method header is missing") }
+    if sent != method { return .Some("Mcp-Method header does not match the body") }
+    let key = match method {
+        "tools/call" => "name",
+        "prompts/get" => "name",
+        "resources/read" => "uri",
+        _ => return .None,
+    }
+    let .Some(raw) = req.header("mcp-name") else { return .Some("Mcp-Name header is missing") }
+    let .Some(name) = decode_value(raw) else { return .Some("Mcp-Name header is malformed") }
+    let expected: Option<str> = match params.get(key) { .Some(n) => n.as_str(), .None => .None }
+    // Without a name in the body the session explains what is missing.
+    if expected is .Some(e) && e != name { return .Some("Mcp-Name header does not match the body") }
+    .None
+}
+
+/// Undoes the `=?base64?...?=` form that carries values a header cannot hold.
+priv fn decode_value(raw: str) -> Option<str> {
+    let head = "=?base64?"
+    if !raw.starts_with(head) || !raw.ends_with("?=") || raw.len() < head.len() + 2 { return .Some(raw.clone()) }
+    let inner = std.bytes.of_str(raw).slice(head.len(), raw.len() - 2)
+    let .Ok(bytes) = try std.enc.base64_decode_vec(inner, .Standard) else { return .None }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// Puts a new session past the handshake, which the client did in an earlier request.
+priv fn prime(mut session: mcp.Session, version: str) {
+    let hello = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{},\"clientInfo\":{\"name\":\"unknown\",\"version\":\"0\"}}}")
+    let _ = session.feed(hello)
+    let ready = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.feed(ready)
+    let _ = session.take_outbound()
+}
+
+priv fn run(move session: mcp.Session, body: [u8], is_modern: bool) -> Step {
+    let event = session.feed(body)
+    let exchange = Exchange { session, is_modern }
+    match move event {
+        .Some(e) => .Ask { exchange, event: e },
+        .None => .Done(finish(move exchange)),
+    }
+}
+
+/// The HTTP status for a JSON-RPC answer. Old versions only report errors in the body.
+priv fn status_of(answer: [u8], is_modern: bool) -> u16 {
+    let .Ok(doc) = try std.json.Doc.parse_bytes(answer) else { return 500 }
+    let .Some(error) = doc.root().get("error") else { return 200 }
+    let code = match error.get("code") { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+    if code == -32700 || code == -32600 { return 400 }
+    if !is_modern { return 200 }
+    match code {
+        -32601 => 404,
+        -32022 => 400,
+        -32021 => 400,
+        _ => 200,
+    }
+}
+
+priv fn is_json(content_type: str) -> bool {
+    let end = content_type.find(";") catch { NotFound { .. } => content_type.len() }
+    std.text.eq_ignore_ascii_case(content_type[0..end].trim(), "application/json")
+}
+
+priv fn mismatch(id: jsonrpc.Id, message: str) -> Step {
+    refuse(400, .Some(id.clone()), jsonrpc.RpcError.new(ERROR_HEADER_MISMATCH, message.clone()))
+}
+
+priv fn refuse(status: u16, id: Option<jsonrpc.Id>, error: jsonrpc.RpcError) -> Step {
+    .Done(error_response(status, id, error))
+}
+
+priv fn error_response(status: u16, id: Option<jsonrpc.Id>, error: jsonrpc.RpcError) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    match id {
+        .Some(i) => jsonrpc.encode_error_into(i, error, mut out),
+        .None => {
+            out.push_str("{\"jsonrpc\":\"2.0\",\"error\":")
+            jsonrpc.encode_rpc_error_object_into(error, mut out)
+            out.push_str("}")
+        },
+    }
+    http.Response.bytes(status, std.bytes.Bytes.into_vec(move out))
+        .with_content_type("application/json")
+        .with_header("cache-control", "no-store")
+}

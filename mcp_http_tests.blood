@@ -1,0 +1,126 @@
+namespace mcp_http
+
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+priv layer Echo: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", 1)?
+        b.add(.Get, "/mcp", 2)?
+        b.add(.Delete, "/mcp", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let spec = mcp.Catalog.Spec { tools: [mcp.Tool.new("echo", "Repeats its input.", mcp.Schema.empty_object()), mcp.Tool.new("año", "Not ASCII.", mcp.Schema.empty_object())] }
+        let .Ok(catalog) = try mcp.Catalog.new(move spec) else { return http.Response.status(500) }
+        let settings = mcp.Session.Config.new("test", "1")
+        settings.max_message_bytes = 2000
+        let .Ok(session) = try mcp.Session.new(move settings, move catalog) else { return http.Response.status(500) }
+        match accept(req, Config { origins: ["https://ours.test"] }, move session) {
+            .Done(response) => response,
+            .Ask { exchange, event } => {
+                if move event is .CallTool(call) {
+                    if call.arguments_raw != "{\"silent\":true}" { let _ = exchange.session.reply_tool(call.id, mcp.Tool.Result.text(call.arguments_raw)) }
+                }
+                finish(move exchange)
+            },
+        }
+    }
+}
+
+priv fn rpc(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params}}"
+}
+
+/// A request without the headers that name the method and the tool.
+priv fn bare(version: str, body: str) -> http.TestReq {
+    http.TestReq.post("/mcp").body_json(body).header("MCP-Protocol-Version", version)
+}
+
+priv fn modern(method: str, params: str) -> http.TestReq {
+    let all = if params == "" { META.clone() } else { "$params,$META" }
+    bare("2026-07-28", rpc(method, all)).header("Mcp-Method", method)
+}
+
+/// Sends the request and expects this status and, somewhere in the body, this text.
+priv fn expect(req: http.TestReq, status: u16, text: str) {
+    provide { Echo, http.Exchange.FromApp } {
+        let .Ok(server) = try http.TestServer.new() else { assert false; return }
+        let res = server.call(req)
+        let body = res.body_text() catch { _ => "not text" }
+        if res.status != status || !body.contains(text) { dbg("${res.status.to_u64()} $body") }
+        assert res.status == status
+        assert body.contains(text)
+    }
+}
+
+test "2026-07-28 requests work without a handshake" {
+    expect(modern("server/discover", ""), 200, "\"supportedVersions\":[\"2026-07-28\"")
+    expect(modern("tools/list", ""), 200, "\"name\":\"echo\"")
+    expect(modern("tools/call", "\"name\":\"echo\",\"arguments\":{\"a\":1}").header("Mcp-Name", "echo"), 200, "{\\\"a\\\":1}")
+}
+
+test "headers must repeat the body" {
+    let call = "\"name\":\"echo\",\"arguments\":{}"
+    expect(modern("tools/call", call), 400, "-32020")
+    expect(modern("tools/call", call).header("Mcp-Name", "other"), 400, "-32020")
+    expect(modern("tools/call", call).header("Mcp-Name", "Echo"), 400, "-32020")
+    expect(bare("2026-07-28", rpc("tools/list", META)), 400, "Mcp-Method header is missing")
+    expect(bare("2026-07-28", rpc("tools/list", META)).header("mcp-method", "TOOLS/LIST"), 400, "-32020")
+    expect(bare("2025-11-25", rpc("tools/list", META)).header("Mcp-Method", "tools/list"), 400, "-32020")
+    expect(http.TestReq.post("/mcp").body_json(rpc("tools/list", META)).header("Mcp-Method", "tools/list"), 400, "\"id\":7")
+}
+
+test "a name that is not ASCII arrives in base64" {
+    let call = "\"name\":\"año\",\"arguments\":{}"
+    expect(modern("tools/call", call).header("Mcp-Name", "=?base64?YcOxbw==?="), 200, "\"content\"")
+    expect(modern("tools/call", call).header("Mcp-Name", "=?base64?ZWNobw==?="), 400, "-32020")
+    expect(modern("tools/call", call).header("Mcp-Name", "=?base64?%%%?="), 400, "malformed")
+    expect(modern("tools/call", call).header("Mcp-Name", "=?base64?="), 400, "-32020")
+}
+
+test "errors of 2026-07-28 have their own status" {
+    expect(modern("ping", ""), 404, "-32601")
+    expect(modern("initialize", ""), 404, "-32601")
+    expect(modern("tools/call", "\"name\":\"zz\",\"arguments\":{}").header("Mcp-Name", "zz"), 200, "-32602")
+    let future = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+    expect(bare("2099-01-01", rpc("tools/list", future)).header("Mcp-Method", "tools/list"), 400, "\"requested\":\"2099-01-01\"")
+    expect(bare("2026-07-28", rpc("tools/list", "")).header("Mcp-Method", "tools/list"), 400, "-32602")
+    let partial = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}"
+    expect(bare("2026-07-28", rpc("tools/list", partial)).header("Mcp-Method", "tools/list"), 400, "-32602")
+}
+
+test "older versions work, each request on its own" {
+    let hello = rpc("initialize", "\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}")
+    expect(http.TestReq.post("/mcp").body_json(hello), 200, "\"protocolVersion\":\"2025-06-18\"")
+    expect(bare("2025-06-18", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), 202, "")
+    expect(bare("2025-06-18", rpc("tools/list", "")), 200, "\"name\":\"echo\"")
+    expect(bare("2025-11-25", rpc("tools/call", "\"name\":\"echo\",\"arguments\":{\"b\":2}")).header("Mcp-Session-Id", "old"), 200, "{\\\"b\\\":2}")
+    expect(bare("2025-11-25", rpc("ping", "")), 200, "\"result\":{}")
+    expect(bare("2025-11-25", rpc("nothing", "")), 200, "-32601")
+    expect(bare("1999-01-01", rpc("tools/list", "")), 400, "-32022")
+}
+
+test "only our own web pages may ask" {
+    expect(modern("tools/list", "").header("Origin", "https://ours.test"), 200, "echo")
+    expect(modern("tools/list", "").header("Origin", "https://evil.test"), 403, "-32600")
+    expect(modern("tools/list", "").header("Origin", "null"), 403, "-32600")
+    expect(http.TestReq.get("/mcp").header("Origin", "https://evil.test"), 403, "")
+}
+
+test "what is not a single JSON message is refused" {
+    expect(http.TestReq.get("/mcp"), 405, "")
+    expect(http.TestReq.delete("/mcp"), 405, "")
+    expect(http.TestReq.post("/mcp").body_text("{}"), 415, "-32600")
+    expect(bare("2026-07-28", "{nope"), 400, "-32700")
+    expect(bare("2026-07-28", ""), 400, "-32700")
+    expect(bare("2026-07-28", "[${rpc("tools/list", META)}]"), 400, "-32600")
+    expect(bare("2026-07-28", "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/list\"}"), 400, "-32600")
+    expect(bare("2026-07-28", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":[1]}"), 400, "")
+    let long = "x"
+    for _ in 0..11 { long = "$long$long" }
+    expect(bare("2026-07-28", rpc("tools/list", "\"x\":\"$long\"")), 413, "too large")
+}
+
+test "a tool that never answers is an error, not silence" {
+    expect(modern("tools/call", "\"name\":\"echo\",\"arguments\":{\"silent\":true}").header("Mcp-Name", "echo"), 500, "-32603")
+}

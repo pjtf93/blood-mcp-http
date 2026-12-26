@@ -1,0 +1,10 @@
+/// `mcp_http`: MCP over HTTP (Streamable HTTP) for servers built on the `mcp` and `http` packages.
+Package {
+    name: "mcp_http"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

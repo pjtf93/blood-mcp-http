@@ -1,0 +1,54 @@
+/// A server with one tool: `greet`. Run it and point an MCP client at `http://localhost:8931/mcp`.
+namespace mcp_http_example
+
+priv const PORT: u16 = 8931
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Greet { pub name: str }
+
+priv fn new_session() -> mcp.Session fails { mcp.Error } {
+    let schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}")?
+    let greet = mcp.Tool.new("greet", "Says hello to someone.", move schema)
+        .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
+    mcp.Session.new(mcp.Session.Config.new("example", "0.1.0"), mcp.Catalog.new(mcp.Catalog.Spec { tools: [move greet] })?)?
+}
+
+priv fn greet(call: mcp.Tool.Call) -> mcp.Tool.Result {
+    match try call.decode<Greet>() {
+        .Ok(args) => mcp.Tool.Result.text("Hello, ${args.name}!"),
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+priv layer Example(move config: mcp_http.Config): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", 1)?
+        b.add(.Get, "/mcp", 2)?
+        b.add(.Delete, "/mcp", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r.clone() }
+        let .Ok(session) = try new_session() else { return http.Response.status(500) }
+        match mcp_http.accept(req, config, move session) {
+            .Done(response) => response,
+            .Ask { exchange, event } => {
+                if move event is .CallTool(call) { let _ = exchange.session.reply_tool(call.id, greet(call)) }
+                mcp_http.finish(move exchange)
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let origins: Vec<str> = ["http://localhost:${PORT.to_u64()}", "http://127.0.0.1:${PORT.to_u64()}"]
+    try {
+        provide { Example(mcp_http.Config { origins }) } {
+            http.serve_with(PORT, http.ServeOptions {}) { _ => http.TickAction.Continue }?
+        }
+        0
+    } catch {
+        _ => { std.sys.Stdio.eprintln("example: cannot serve on port ${PORT.to_u64()}"); 1 }
+    }
+}
